@@ -328,17 +328,31 @@ public class Loader {
             boolean isHandler = handlerMethods.containsKey(className);
             if (!isTarget && !isHandler) return null;
 
-            byte[] result = buffer;
-            if (isHandler) result = publicizeHandlers(className, result);
-            if (isTarget) result = transformTarget(className, result);
-            return result;
+            try {
+                byte[] result = buffer;
+                if (isHandler) result = publicizeHandlers(className, result);
+                if (isTarget) result = transformTarget(className, result);
+                return result;
+            } catch (Throwable t) {
+                t.printStackTrace(Logger.STDOUT);
+                return null;
+            }
         }
 
         static byte[] publicizeHandlers(String className, byte[] buffer) {
             Set<String> methods = handlerMethods.get(className);
             if (methods == null || methods.isEmpty()) return buffer;
             ClassReader cr = new ClassReader(buffer);
-            ClassWriter cw = new ClassWriter(cr, 0);
+            ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS) {
+                @Override
+                protected String getCommonSuperClass(String a, String b) {
+                    try {
+                        return super.getCommonSuperClass(a, b);
+                    } catch (Throwable e) {
+                        return "java/lang/Object";
+                    }
+                }
+            };
             cr.accept(new ClassVisitor(Opcodes.ASM9, cw) {
                 @Override
                 public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {

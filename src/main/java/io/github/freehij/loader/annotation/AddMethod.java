@@ -13,4 +13,6 @@ public @interface AddMethod {
     String[] argsString() default { };
     Class<?>[] argsClass() default { };
     boolean isStatic() default false;
+    boolean dumpLocals() default false;
+    boolean provideHelper() default false;
 }

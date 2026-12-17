@@ -1,5 +1,8 @@
 package io.github.freehij.loader.util;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.*;
 import java.util.ArrayList;
 import java.util.List;
@@ -138,6 +141,33 @@ public class Reflector {
             return new Reflector(method.getReturnType(), result);
         } catch (Exception var6) {
             throw new RuntimeException("Failed to invoke method: " + methodName, var6);
+        }
+    }
+
+    public Reflector invokeSuper(String methodName, String descriptor, Object... args) {
+        return invokeSuperRaw(methodName, parseDescriptor(descriptor), args);
+    }
+
+    public Reflector invokeSuperRaw(String methodName, Class<?>[] paramTypes, Object... args) {
+        try {
+            if (object == null) throw new NotStaticException("Not a static method: " + methodName);
+            Class<?> searchClass = clazz.getSuperclass();
+            Method method = null;
+            while (searchClass != null && method == null) {
+                try {
+                    method = searchClass.getDeclaredMethod(methodName, paramTypes);
+                } catch (NoSuchMethodException e) {
+                    searchClass = searchClass.getSuperclass();
+                }
+            }
+            if (method == null) throw new NoSuchMethodException("Method not found: " + methodName);
+            method.setAccessible(true);
+            MethodHandle handle = MethodHandles.privateLookupIn(clazz, MethodHandles.lookup())
+                    .findSpecial(searchClass, methodName, MethodType.methodType(method.getReturnType(), paramTypes), clazz);
+            Object result = handle.bindTo(object).invokeWithArguments(args);
+            return new Reflector(method.getReturnType(), result);
+        } catch (Throwable e) {
+            throw new RuntimeException("Failed to invoke super method: " + methodName, e);
         }
     }
 
