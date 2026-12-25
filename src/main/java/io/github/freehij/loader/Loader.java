@@ -19,6 +19,7 @@ import io.github.freehij.loader.util.Logger;
 import net.lenni0451.classtransform.TransformerManager;
 import net.lenni0451.classtransform.utils.tree.IClassProvider;
 import org.objectweb.asm.*;
+import org.objectweb.asm.commons.AnalyzerAdapter;
 
 import java.io.*;
 import java.lang.instrument.ClassFileTransformer;
@@ -64,18 +65,11 @@ public class Loader {
 
     public static void premain(String args, Instrumentation inst) {
         defineMods();
-        processInjectionClass("io/github/freehij/injections/PaperclipClassPathFixer",
-                Thread.currentThread().getContextClassLoader());
-        processInjectionClass("io/github/freehij/injections/VanillaServerClassPathFixer",
-                Thread.currentThread().getContextClassLoader());
-        if (hasFabricOrQuilt()) {
-            processInjectionClass("io/github/freehij/injections/KnotClassPathFixer",
-                    Thread.currentThread().getContextClassLoader());
-            processInjectionClass("io/github/freehij/injections/KntFixr2",
-                    Thread.currentThread().getContextClassLoader());
-        } else if (hasNeoForge()) {
-            processInjectionClass("io/github/freehij/injections/FancyMLClassPathFixer",
-                    Thread.currentThread().getContextClassLoader());
+        processFixers("PaperclipClassPathFixer", "VanillaServerClassPathFixer");
+        if (hasClass("net.fabricmc.loader.impl.FabricLoaderImpl", "net.fabricmc.installer.Main")) {
+            processFixers("KnotClassPathFixer", "KntFixr2");
+        } else if (hasClass("net.neoforged.fml.startup.Client")) {
+            processFixers("FancyMLClassPathFixer");
         } else {
             for (URL url : modUrls) {
                 try {
@@ -94,23 +88,19 @@ public class Loader {
         transformerManager.hookInstrumentation(inst);
     }
 
-    static boolean hasFabricOrQuilt() {
-        try {
-            Class.forName("net.fabricmc.loader.impl.FabricLoaderImpl");
-            return true;
-        } catch (ClassNotFoundException ignored) {}
-        try {
-            Class.forName("net.fabricmc.installer.Main");
-            return true;
-        } catch (ClassNotFoundException ignored) {}
-        return false;
+    static void processFixers(String... names) {
+        for (String name : names) {
+            processInjectionClass("io/github/freehij/injections/" + name, Thread.currentThread().getContextClassLoader());
+        }
     }
 
-    static boolean hasNeoForge() {
-        try {
-            Class.forName("net.neoforged.fml.startup.Client");
-            return true;
-        } catch (ClassNotFoundException ignored) {}
+    static boolean hasClass(String... names) {
+        for (String name : names) {
+            try {
+                Class.forName(name);
+                return true;
+            } catch (ClassNotFoundException ignored) {}
+        }
         return false;
     }
 
@@ -331,7 +321,7 @@ public class Loader {
             try {
                 byte[] result = buffer;
                 if (isHandler) result = publicizeHandlers(className, result);
-                if (isTarget) result = transformTarget(className, result);
+                if (isTarget) result = transformTarget(className, result, l);
                 return result;
             } catch (Throwable t) {
                 t.printStackTrace(Logger.STDOUT);
@@ -357,7 +347,7 @@ public class Loader {
                 @Override
                 public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
                     if (methods.contains(name + desc)) {
-                        access = (access | Opcodes.ACC_PUBLIC) & ~(Opcodes.ACC_PRIVATE | Opcodes.ACC_PROTECTED);
+                        access = withAccess(access, AccessMode.PUBLIC);
                     }
                     return super.visitMethod(access, name, desc, sig, ex);
                 }
@@ -365,7 +355,7 @@ public class Loader {
             return cw.toByteArray();
         }
 
-        static byte[] transformTarget(String className, byte[] buffer) {
+        static byte[] transformTarget(String className, byte[] buffer, ClassLoader loader) {
             Logger.debug("Loading " + className, Loader.class);
             ClassReader cr = new ClassReader(buffer);
             Map<String, Map<Integer, LocalVarInfo>> localInfo = Collections.emptyMap();
@@ -378,9 +368,9 @@ public class Loader {
                     }
                 }
             }
-            Map<String, Boolean> fieldStaticness = collectStaticFields(cr);
+            ClassLookup lookup = new ClassLookup(className, buffer, loader);
             ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
-            cr.accept(new InjectionClassVisitor(cw, className, localInfo, fieldStaticness), 0);
+            cr.accept(new InjectionClassVisitor(cw, className, localInfo, lookup), ClassReader.EXPAND_FRAMES);
             return cw.toByteArray();
         }
     }
@@ -403,16 +393,100 @@ public class Loader {
         return result;
     }
 
-    static Map<String, Boolean> collectStaticFields(ClassReader cr) {
-        Map<String, Boolean> result = new HashMap<>();
-        cr.accept(new ClassVisitor(Opcodes.ASM9) {
-            @Override
-            public FieldVisitor visitField(int access, String name, String descriptor, String sig, Object value) {
-                result.put(name, (access & Opcodes.ACC_STATIC) != 0);
-                return null;
+    static class ClassLookup {
+        record Info(List<String> parents, Map<String, Integer> fields) { }
+
+        final String self;
+        final byte[] selfBytes;
+        final ClassLoader loader;
+        final Map<String, Info> cache = new HashMap<>();
+
+        ClassLookup(String self, byte[] selfBytes, ClassLoader loader) {
+            this.self = self;
+            this.selfBytes = selfBytes;
+            this.loader = loader != null ? loader : ClassLoader.getSystemClassLoader();
+        }
+
+        Info info(String name) {
+            return cache.computeIfAbsent(name, this::read);
+        }
+
+        Info read(String name) {
+            List<String> parents = new ArrayList<>();
+            Map<String, Integer> fields = new HashMap<>();
+            for (InterfaceSetupPoint setup : interfaceSetups.getOrDefault(name, List.of())) {
+                if (setup.operation == InterfaceOperation.ADD) Collections.addAll(parents, setup.targets);
             }
-        }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-        return result;
+            try (InputStream in = name.equals(self) ? new ByteArrayInputStream(selfBytes)
+                    : loader.getResourceAsStream(name + ".class")) {
+                if (in != null) new ClassReader(in).accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visit(int version, int access, String n, String sig, String superName,
+                                      String[] interfaces) {
+                        Collections.addAll(parents, interfaces);
+                        if (superName != null) parents.add(superName);
+                    }
+
+                    @Override
+                    public FieldVisitor visitField(int access, String n, String desc, String sig, Object value) {
+                        fields.put(n + " " + desc, access);
+                        return null;
+                    }
+                }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            } catch (IOException e) {
+                e.printStackTrace(Logger.STDOUT);
+            }
+            return new Info(parents, fields);
+        }
+
+        Integer findField(String owner, String name, String desc) {
+            Info info = info(owner);
+            Integer access = info.fields.get(name + " " + desc);
+            if (access != null && visible(owner, name, access)) return access;
+            for (String parent : info.parents) {
+                Integer inherited = findField(parent, name, desc);
+                if (inherited != null) return inherited;
+            }
+            return null;
+        }
+
+        boolean visible(String owner, String name, int access) {
+            if (owner.equals(self)) return true;
+            for (FieldFlagsPoint point : fieldFlags.getOrDefault(owner, List.of())) {
+                if (point.contains(name)) access = withAccess(access, point.access);
+            }
+            if ((access & (Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED)) != 0) return true;
+            return (access & Opcodes.ACC_PRIVATE) == 0 && owner.substring(0, owner.lastIndexOf('/') + 1)
+                    .equals(self.substring(0, self.lastIndexOf('/') + 1));
+        }
+
+        boolean assignable(String from, String to) {
+            if (from.equals(to) || to.equals("java/lang/Object")) return true;
+            if (from.startsWith("[")) {
+                if (to.equals("java/lang/Cloneable") || to.equals("java/io/Serializable")) return true;
+                if (!to.startsWith("[")) return false;
+                Type f = Type.getType(from.substring(1)), t = Type.getType(to.substring(1));
+                if (f.getSort() < Type.ARRAY || t.getSort() < Type.ARRAY) return f.equals(t);
+                return assignable(f.getInternalName(), t.getInternalName());
+            }
+            for (String parent : info(from).parents) {
+                if (assignable(parent, to)) return true;
+            }
+            return false;
+        }
+
+        boolean hasLocal(List<Object> locals, int index, Type wanted) {
+            if (locals == null || index < 0 || index >= locals.size()) return false;
+            Object value = locals.get(index);
+            return switch (wanted.getSort()) {
+                case Type.BOOLEAN, Type.CHAR, Type.BYTE, Type.SHORT, Type.INT -> Opcodes.INTEGER.equals(value);
+                case Type.FLOAT -> Opcodes.FLOAT.equals(value);
+                case Type.LONG -> Opcodes.LONG.equals(value);
+                case Type.DOUBLE -> Opcodes.DOUBLE.equals(value);
+                default -> Opcodes.NULL.equals(value)
+                        || value instanceof String type && assignable(type, wanted.getInternalName());
+            };
+        }
     }
 
     static class InjectionClassVisitor extends ClassVisitor {
@@ -420,16 +494,16 @@ public class Loader {
         final List<InjectionPoint> points;
         final List<FieldFlagsPoint> fieldFlagsPoints;
         final Map<String, Map<Integer, LocalVarInfo>> localInfo;
-        final Map<String, Boolean> fieldStaticness;
+        final ClassLookup lookup;
 
         InjectionClassVisitor(ClassVisitor cv, String className, Map<String, Map<Integer, LocalVarInfo>> localInfo,
-                              Map<String, Boolean> fieldStaticness) {
+                              ClassLookup lookup) {
             super(Opcodes.ASM9, cv);
             this.className = className;
             this.points = injectionPoints.get(className);
             this.fieldFlagsPoints = fieldFlags.get(className);
             this.localInfo = localInfo;
-            this.fieldStaticness = fieldStaticness;
+            this.lookup = lookup;
         }
 
         @Override
@@ -462,26 +536,7 @@ public class Loader {
                     } else if (point.finalMode == FinalMode.FINAL) {
                         access |= Opcodes.ACC_FINAL;
                     }
-                    switch (point.access) {
-                        case PUBLIC:
-                            access &= ~(Opcodes.ACC_PRIVATE | Opcodes.ACC_PROTECTED);
-                            access |= Opcodes.ACC_PUBLIC;
-                            break;
-                        case PROTECTED:
-                            access &= ~(Opcodes.ACC_PRIVATE | Opcodes.ACC_PUBLIC);
-                            access |= Opcodes.ACC_PROTECTED;
-                            break;
-                        case PRIVATE:
-                            access &= ~(Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED);
-                            access |= Opcodes.ACC_PRIVATE;
-                            break;
-                        case PACKAGE_PRIVATE:
-                            access &= ~(Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED | Opcodes.ACC_PRIVATE);
-                            break;
-                        case KEEP:
-                        default:
-                            break;
-                    }
+                    access = withAccess(access, point.access);
                 }
             }
             return super.visitField(access, name, descriptor, signature, value);
@@ -498,8 +553,8 @@ public class Loader {
                     Logger.debug("Transforming " + name + desc +
                             ", handler: " + point.handlerClass + "." + point.handlerMethod, this);
                     point.satisfied = true;
-                    mv = new InjectionMethodVisitor(mv, access, desc, point, className, methodLocals,
-                            fieldStaticness);
+                    AnalyzerAdapter analyzer = new AnalyzerAdapter(className, access, name, desc, mv);
+                    mv = new InjectionMethodVisitor(analyzer, access, desc, point, className, methodLocals, lookup);
                 }
             }
             return mv;
@@ -510,23 +565,16 @@ public class Loader {
             if (points != null) {
                 for (InjectionPoint point : points) {
                     if (point.satisfied) continue;
-                    FailStrategy failStrategy = point.inject.failStrategy();
-                    if (failStrategy.ordinal() > 0) {
-                        new NoSuchMethodException("Couldn't find a method required to satisfy " + point)
-                                .printStackTrace(Logger.STDOUT);
-                        if (failStrategy == FailStrategy.HARD) System.exit(2);
-                    }
+                    fail(point.inject.failStrategy(),
+                            new NoSuchMethodException("Couldn't find a method required to satisfy " + point));
                 }
             }
             if (fieldFlagsPoints != null) {
                 for (FieldFlagsPoint point : fieldFlagsPoints) {
                     for (String name : point.names) {
                         if (point.satisfied.contains(name)) continue;
-                        if (point.failStrategy.ordinal() > 0) {
-                            new NoSuchFieldException("Couldn't find field '" + name + "' required to satisfy " + point)
-                                    .printStackTrace(Logger.STDOUT);
-                            if (point.failStrategy == FailStrategy.HARD) System.exit(2);
-                        }
+                        fail(point.failStrategy, new NoSuchFieldException(
+                                "Couldn't find field '" + name + "' required to satisfy " + point));
                     }
                 }
             }
@@ -543,17 +591,19 @@ public class Loader {
         final Set<Integer> initializedSlots = new HashSet<>();
         final Map<Integer, String> slotTypes = new HashMap<>();
         final Map<Integer, LocalVarInfo> slotInfo;
-        final Map<String, Boolean> fieldStaticness;
+        final AnalyzerAdapter analyzer;
+        final ClassLookup lookup;
 
-        InjectionMethodVisitor(MethodVisitor mv, int access, String desc, InjectionPoint injection, String className,
-                               Map<Integer, LocalVarInfo> slotInfo, Map<String, Boolean> fieldStaticness) {
+        InjectionMethodVisitor(AnalyzerAdapter mv, int access, String desc, InjectionPoint injection, String className,
+                               Map<Integer, LocalVarInfo> slotInfo, ClassLookup lookup) {
             super(Opcodes.ASM9, mv);
             this.injection = injection;
             methodAccess = access;
             methodDesc = desc;
             this.className = className;
             this.slotInfo = slotInfo != null ? slotInfo : Collections.emptyMap();
-            this.fieldStaticness = fieldStaticness;
+            analyzer = mv;
+            this.lookup = lookup;
         }
 
         @Override
@@ -565,28 +615,19 @@ public class Loader {
 
         @Override
         public void visitInsn(int opcode) {
-            if (inInjection) {
-                super.visitInsn(opcode);
-                return;
-            }
-            if (injection.inject.at() == At.RETURN && isReturn(opcode)) {
-                injectHelper();
-                super.visitInsn(opcode);
-                hasReturned = true;
-            } else {
-                super.visitInsn(opcode);
-                if (isReturn(opcode)) hasReturned = true;
-            }
+            boolean returning = !inInjection && isReturn(opcode);
+            if (returning && injection.inject.at() == At.RETURN) injectHelper();
+            super.visitInsn(opcode);
+            if (returning) hasReturned = true;
         }
 
         @Override
         public void visitVarInsn(int opcode, int var) {
-            if (inInjection) {
+            if (inInjection || opcode == Opcodes.RET) {
                 super.visitVarInsn(opcode, var);
                 return;
             }
             boolean isStore = opcode >= Opcodes.ISTORE && opcode <= Opcodes.ASTORE;
-            boolean isLoad  = opcode >= Opcodes.ILOAD  && opcode <= Opcodes.ALOAD;
             if (isStore) {
                 handleInjection(AdvancedAt.At.ASSIGN_LOCAL, localStoreCount,
                         adv -> adv.optional().isBlank() || var == Integer.parseInt(adv.optional().trim()),
@@ -596,13 +637,10 @@ public class Loader {
                             slotTypes.put(var, storeType(opcode, var));
                         });
                 localStoreCount++;
-            } else if (isLoad) {
-                handleInjection(AdvancedAt.At.FETCH_LOCAL, localLoadCount,
+            } else {
+                handleInjection(AdvancedAt.At.FETCH_LOCAL, localLoadCount++,
                         adv -> adv.optional().isBlank() || var == Integer.parseInt(adv.optional().trim()),
                         () -> super.visitVarInsn(opcode, var));
-                localLoadCount++;
-            } else {
-                super.visitVarInsn(opcode, var);
             }
         }
 
@@ -613,20 +651,10 @@ public class Loader {
                 return;
             }
             boolean isPut = opcode == Opcodes.PUTFIELD || opcode == Opcodes.PUTSTATIC;
-            boolean isGet = opcode == Opcodes.GETFIELD || opcode == Opcodes.GETSTATIC;
-            if (isPut) {
-                handleInjection(AdvancedAt.At.ASSIGN_FIELD, fieldStoreCount,
-                        adv -> adv.optional().isBlank() || name.equals(adv.optional().trim()),
-                        () -> super.visitFieldInsn(opcode, owner, name, descriptor));
-                fieldStoreCount++;
-            } else if (isGet) {
-                handleInjection(AdvancedAt.At.FETCH_FIELD, fieldLoadCount,
-                        adv -> adv.optional().isBlank() || name.equals(adv.optional().trim()),
-                        () -> super.visitFieldInsn(opcode, owner, name, descriptor));
-                fieldLoadCount++;
-            } else {
-                super.visitFieldInsn(opcode, owner, name, descriptor);
-            }
+            handleInjection(isPut ? AdvancedAt.At.ASSIGN_FIELD : AdvancedAt.At.FETCH_FIELD,
+                    isPut ? fieldStoreCount++ : fieldLoadCount++,
+                    adv -> adv.optional().isBlank() || name.equals(adv.optional().trim()),
+                    () -> super.visitFieldInsn(opcode, owner, name, descriptor));
         }
 
         @Override
@@ -635,15 +663,9 @@ public class Loader {
                 super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
                 return;
             }
-            if (opcode >= Opcodes.INVOKEVIRTUAL && opcode <= Opcodes.INVOKEDYNAMIC) {
-                handleInjection(AdvancedAt.At.INVOKE, invokeCount,
-                        adv -> adv.optional().isBlank() || matchesMethod(adv.optional().trim(), owner, name,
-                                descriptor),
-                        () -> super.visitMethodInsn(opcode, owner, name, descriptor, isInterface));
-                invokeCount++;
-            } else {
-                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-            }
+            handleInjection(AdvancedAt.At.INVOKE, invokeCount++,
+                    adv -> adv.optional().isBlank() || matchesMethod(adv.optional().trim(), owner, name, descriptor),
+                    () -> super.visitMethodInsn(opcode, owner, name, descriptor, isInterface));
         }
 
         @Override
@@ -719,7 +741,9 @@ public class Loader {
             if (inInjection) return;
             if (injection.inject.dumpLocals()) dumpLocals();
             inInjection = true;
-            generateHelperCall(this, methodAccess, methodDesc, injection, className, fieldStaticness);
+            List<Object> locals = analyzer.locals == null ? null : new ArrayList<>(analyzer.locals);
+            List<Object> stack = analyzer.stack == null ? null : new ArrayList<>(analyzer.stack);
+            generateHelperCall(this, methodAccess, methodDesc, injection, lookup, locals, stack);
             inInjection = false;
         }
 
@@ -744,30 +768,73 @@ public class Loader {
         }
     }
 
-    static void loadParam(MethodVisitor mv, boolean isStatic, String className, ParsedParameter param,
-                          Map<String, Boolean> fieldStaticness) {
+    static void loadParam(MethodVisitor mv, boolean isStatic, InjectionPoint injection, ParsedParameter param,
+                          ClassLookup lookup, List<Object> locals) {
         Type paramType = param.type;
         if (param.nField != null) {
             NFieldData nf = param.nField;
             String fieldDesc = nf.typeDesc() != null ? nf.typeDesc() : paramType.getDescriptor();
             Type fieldType = Type.getType(fieldDesc);
-            boolean fieldStatic = fieldStaticness.getOrDefault(nf.name(), false);
-            if (!fieldStatic) {
-                if (isStatic) {
-                    mv.visitInsn(Opcodes.ACONST_NULL);
-                } else {
-                    mv.visitVarInsn(Opcodes.ALOAD, 0);
-                }
+            Integer access = lookup.findField(lookup.self, nf.name(), fieldDesc);
+            boolean fieldStatic = access != null && (access & Opcodes.ACC_STATIC) != 0;
+            boolean noThis = isStatic || locals != null && !locals.isEmpty()
+                    && Opcodes.UNINITIALIZED_THIS.equals(locals.get(0));
+            if (access == null || !fieldStatic && noThis) {
+                loadMissing(mv, paramType, nf.failStrategy(), "field '" + nf.name() + "' " + fieldDesc, injection);
+                return;
             }
-            mv.visitFieldInsn(fieldStatic ? Opcodes.GETSTATIC : Opcodes.GETFIELD, className, nf.name(), fieldDesc);
+            if (!fieldStatic) mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(fieldStatic ? Opcodes.GETSTATIC : Opcodes.GETFIELD, lookup.self, nf.name(), fieldDesc);
             convertType(mv, fieldType, paramType);
         } else if (param.nLocal != null) {
             NLocalData nl = param.nLocal;
             String localDesc = nl.typeDesc() != null ? nl.typeDesc() : paramType.getDescriptor();
             Type localType = Type.getType(localDesc);
+            if (!lookup.hasLocal(locals, nl.index(), localType)) {
+                loadMissing(mv, paramType, nl.failStrategy(), "local " + nl.index() + " " + localDesc, injection);
+                return;
+            }
             mv.visitVarInsn(localType.getOpcode(Opcodes.ILOAD), nl.index());
             convertType(mv, localType, paramType);
         }
+    }
+
+    static void loadMissing(MethodVisitor mv, Type type, FailStrategy failStrategy, String what,
+                            InjectionPoint injection) {
+        fail(failStrategy, new IllegalStateException("Couldn't retrieve " + what + " for " + injection));
+        mv.visitInsn(switch (type.getSort()) {
+            case Type.BOOLEAN, Type.CHAR, Type.BYTE, Type.SHORT, Type.INT -> Opcodes.ICONST_0;
+            case Type.FLOAT -> Opcodes.FCONST_0;
+            case Type.LONG -> Opcodes.LCONST_0;
+            case Type.DOUBLE -> Opcodes.DCONST_0;
+            default -> Opcodes.ACONST_NULL;
+        });
+    }
+
+    static void fail(FailStrategy failStrategy, Exception e) {
+        if (failStrategy.ordinal() == 0) return;
+        e.printStackTrace(Logger.STDOUT);
+        if (failStrategy == FailStrategy.HARD) System.exit(2);
+    }
+
+    static int withAccess(int access, AccessMode mode) {
+        if (mode == AccessMode.KEEP) return access;
+        return access & ~(Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED | Opcodes.ACC_PRIVATE) | switch (mode) {
+            case PUBLIC -> Opcodes.ACC_PUBLIC;
+            case PROTECTED -> Opcodes.ACC_PROTECTED;
+            case PRIVATE -> Opcodes.ACC_PRIVATE;
+            default -> 0;
+        };
+    }
+
+    static Object[] toFrame(List<Object> slots) {
+        List<Object> result = new ArrayList<>();
+        for (int i = 0; i < slots.size(); i++) {
+            Object value = slots.get(i);
+            result.add(value);
+            if (Opcodes.LONG.equals(value) || Opcodes.DOUBLE.equals(value)) i++;
+        }
+        return result.toArray();
     }
 
     static void convertType(MethodVisitor mv, Type from, Type to) {
@@ -786,12 +853,13 @@ public class Loader {
     }
 
     static void generateHelperCall(MethodVisitor mv, int access, String desc, InjectionPoint injection,
-                                   String className, Map<String, Boolean> fieldStaticness) {
+                                   ClassLookup lookup, List<Object> frameLocals, List<Object> stack) {
         if (!injection.inject.provideHelper()) {
-            generateDirectCall(mv, access, injection, className, fieldStaticness);
+            generateDirectCall(mv, access, injection, lookup, frameLocals);
             return;
         }
 
+        String className = lookup.self;
         boolean isStatic = (access & Opcodes.ACC_STATIC) != 0;
         Type returnType = Type.getReturnType(desc);
         boolean hasReturnValue = injection.inject.at() == At.RETURN && returnType != Type.VOID_TYPE;
@@ -866,7 +934,7 @@ public class Loader {
         handlerTypes.add(Type.getObjectType("io/github/freehij/loader/util/InjectionHelper"));
         for (ParsedParameter param : injection.parameters) {
             if (param.nField == null && param.nLocal == null) continue;
-            loadParam(mv, isStatic, className, param, fieldStaticness);
+            loadParam(mv, isStatic, injection, param, lookup, frameLocals);
             handlerTypes.add(param.type);
         }
         mv.visitMethodInsn(Opcodes.INVOKESTATIC,
@@ -888,11 +956,7 @@ public class Loader {
                 mv.visitInsn(Opcodes.DUP);
                 mv.visitIntInsn(Opcodes.BIPUSH, i);
                 mv.visitInsn(Opcodes.AALOAD);
-                if (argType.getSort() <= Type.DOUBLE) {
-                    unbox(mv, argType);
-                } else {
-                    mv.visitTypeInsn(Opcodes.CHECKCAST, argType.getInternalName());
-                }
+                unbox(mv, argType);
                 mv.visitVarInsn(argType.getOpcode(Opcodes.ISTORE), localIndex);
                 localIndex += argType.getSize();
             }
@@ -912,11 +976,7 @@ public class Loader {
                 mv.visitInsn(Opcodes.DUP);
                 mv.visitIntInsn(Opcodes.BIPUSH, i);
                 mv.visitInsn(Opcodes.AALOAD);
-                if (localType.getSort() <= Type.DOUBLE) {
-                    unbox(mv, localType);
-                } else {
-                    mv.visitTypeInsn(Opcodes.CHECKCAST, localType.getInternalName());
-                }
+                unbox(mv, localType);
                 mv.visitVarInsn(localType.getOpcode(Opcodes.ISTORE), local.index());
             }
             mv.visitInsn(Opcodes.POP);
@@ -939,7 +999,12 @@ public class Loader {
         }
 
         mv.visitLabel(continueLabel);
-        mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+        if (frameLocals != null) {
+            Object[] restoredLocals = toFrame(frameLocals);
+            Object[] restoredStack = toFrame(hasReturnValue
+                    ? stack.subList(0, stack.size() - returnType.getSize()) : stack);
+            mv.visitFrame(Opcodes.F_NEW, restoredLocals.length, restoredLocals, restoredStack.length, restoredStack);
+        }
         if (hasReturnValue) {
             mv.visitVarInsn(returnType.getOpcode(Opcodes.ILOAD), returnLocal);
         }
@@ -949,10 +1014,8 @@ public class Loader {
         String str = local.type();
         if (!str.isEmpty()) {
             String s = str.replace('.', '/');
-            if (s.length() == 1) return Type.getType(s);
-            if (s.startsWith("[")) return Type.getType(s);
-            if (s.startsWith("L") && s.endsWith(";")) return Type.getType(s);
-            return Type.getObjectType(s);
+            boolean isDescriptor = s.length() == 1 || s.startsWith("[") || s.startsWith("L") && s.endsWith(";");
+            return isDescriptor ? Type.getType(s) : Type.getObjectType(s);
         }
         Class<?> c = local.typeClass();
         if (c != NotSpecified.class) return Type.getType(c);
@@ -960,11 +1023,11 @@ public class Loader {
     }
 
     static void generateDirectCall(MethodVisitor mv, int access, InjectionPoint injection,
-                                   String className, Map<String, Boolean> fieldStaticness) {
+                                   ClassLookup lookup, List<Object> locals) {
         boolean isStatic = (access & Opcodes.ACC_STATIC) != 0;
         List<Type> paramTypes = new ArrayList<>();
         for (ParsedParameter param : injection.parameters) {
-            loadParam(mv, isStatic, className, param, fieldStaticness);
+            loadParam(mv, isStatic, injection, param, lookup, locals);
             paramTypes.add(param.type);
         }
         mv.visitMethodInsn(Opcodes.INVOKESTATIC,
@@ -974,39 +1037,25 @@ public class Loader {
                 false);
     }
 
-    static void boxElement(MethodVisitor mv, Type type) {
-        switch (type.getSort()) {
-            case Type.BOOLEAN: box(mv, "java/lang/Boolean", "(Z)Ljava/lang/Boolean;"); break;
-            case Type.BYTE: box(mv, "java/lang/Byte", "(B)Ljava/lang/Byte;"); break;
-            case Type.CHAR: box(mv, "java/lang/Character", "(C)Ljava/lang/Character;"); break;
-            case Type.SHORT: box(mv, "java/lang/Short", "(S)Ljava/lang/Short;"); break;
-            case Type.INT: box(mv, "java/lang/Integer", "(I)Ljava/lang/Integer;"); break;
-            case Type.FLOAT: box(mv, "java/lang/Float", "(F)Ljava/lang/Float;"); break;
-            case Type.LONG: box(mv, "java/lang/Long", "(J)Ljava/lang/Long;"); break;
-            case Type.DOUBLE: box(mv, "java/lang/Double", "(D)Ljava/lang/Double;"); break;
-        }
+    static String wrapperOf(Type type) {
+        int sort = type.getSort();
+        if (sort < Type.BOOLEAN || sort > Type.DOUBLE) return null;
+        return "java/lang/" + new String[]{"Boolean", "Character", "Byte", "Short",
+                "Integer", "Float", "Long", "Double"}[sort - 1];
     }
 
-    static void box(MethodVisitor mv, String owner, String descriptor) {
-        mv.visitMethodInsn(Opcodes.INVOKESTATIC, owner, "valueOf", descriptor, false);
+    static void boxElement(MethodVisitor mv, Type type) {
+        String wrapper = wrapperOf(type);
+        if (wrapper == null) return;
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, wrapper, "valueOf",
+                "(" + type.getDescriptor() + ")L" + wrapper + ";", false);
     }
 
     static void unbox(MethodVisitor mv, Type type) {
-        int sort = type.getSort();
-        if (sort >= Type.BOOLEAN && sort <= Type.DOUBLE) {
-            String[] wrappers = {
-                    "java/lang/Boolean", "java/lang/Byte", "java/lang/Character",
-                    "java/lang/Short", "java/lang/Integer", "java/lang/Float",
-                    "java/lang/Long", "java/lang/Double"
-            };
-            String[] methods = {"booleanValue", "byteValue", "charValue", "shortValue",
-                    "intValue", "floatValue", "longValue", "doubleValue"};
-            String[] descs = {"()Z", "()B", "()C", "()S", "()I", "()F", "()J", "()D"};
-            String wrapper = wrappers[sort - 1];
-            mv.visitTypeInsn(Opcodes.CHECKCAST, wrapper);
-            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, wrapper, methods[sort - 1], descs[sort - 1], false);
-        } else if (sort == Type.ARRAY || sort == Type.OBJECT) {
-            mv.visitTypeInsn(Opcodes.CHECKCAST, type.getInternalName());
-        }
+        String wrapper = wrapperOf(type);
+        mv.visitTypeInsn(Opcodes.CHECKCAST, wrapper != null ? wrapper : type.getInternalName());
+        if (wrapper == null) return;
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, wrapper, type.getClassName() + "Value",
+                "()" + type.getDescriptor(), false);
     }
 }
